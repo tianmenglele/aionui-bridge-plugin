@@ -20283,6 +20283,12 @@
     seenOrder: [],
     handledFpByConv: {},
     handledOrder: [],
+    expandedKeysByConv: {},
+    expandedOrder: [],
+    recentDirectSendByConv: {},
+    recentDirectOrder: [],
+    bgRetriedCardKeysByConv: {},
+    bgRetriedOrder: [],
     attemptsByConv: {},
     attemptOrder: [],
     quotaResetByFp: {},
@@ -20291,6 +20297,11 @@
     countdownFp: '',
     countdownConv: '',
     countdownRemain: 0,
+    bgRetryTimer: null,
+    bgRetryConv: '',
+    bgRetryCardKey: '',
+    bgRetryRemain: 0,
+    bgRetryText: '',
     inflightByConv: {},
     styleInjected: false,
   };
@@ -20663,12 +20674,12 @@
   }
 
   function getOrCacheErrorCardFp(card, cleanTxt) {
-    if (card && card.getAttribute) {
-      var cached = card.getAttribute('data-cb-raw-fp');
-      if (cached) return cached;
-    }
     var fp = hashErrFingerprint(cleanTxt);
-    if (card && card.setAttribute) card.setAttribute('data-cb-raw-fp', fp);
+    if (card && card.getAttribute && card.setAttribute) {
+      if (card.getAttribute('data-cb-raw-fp') !== fp) {
+        card.setAttribute('data-cb-raw-fp', fp);
+      }
+    }
     return fp;
   }
 
@@ -20789,6 +20800,136 @@
     errRecState.countdownFp = '';
     errRecState.countdownConv = '';
     errRecState.countdownRemain = 0;
+  }
+
+  function cancelBgRetryCountdown() {
+    if (errRecState.bgRetryTimer) {
+      clearInterval(errRecState.bgRetryTimer);
+      errRecState.bgRetryTimer = null;
+    }
+    errRecState.bgRetryConv = '';
+    errRecState.bgRetryCardKey = '';
+    errRecState.bgRetryRemain = 0;
+    errRecState.bgRetryText = '';
+  }
+
+  function markBgCardRetryState(convKey, cardExpandKey, statusVal) {
+    if (!convKey || !cardExpandKey) return;
+    if (!errRecState.bgRetriedCardKeysByConv[convKey]) {
+      errRecState.bgRetriedCardKeysByConv[convKey] = {};
+      errRecState.bgRetriedOrder.push(convKey);
+      pruneMapLru(errRecState.bgRetriedCardKeysByConv, errRecState.bgRetriedOrder, ERR_REC_MAX_CACHE_KEYS);
+    }
+    if (statusVal) errRecState.bgRetriedCardKeysByConv[convKey][cardExpandKey] = String(statusVal);
+    else delete errRecState.bgRetriedCardKeysByConv[convKey][cardExpandKey];
+  }
+
+  function setInfoCardExpanded(convKey, cardExpandKey, flag) {
+    if (!convKey || !cardExpandKey) return;
+    if (flag) {
+      if (!errRecState.expandedKeysByConv[convKey]) {
+        errRecState.expandedKeysByConv[convKey] = {};
+        errRecState.expandedOrder.push(convKey);
+        pruneMapLru(errRecState.expandedKeysByConv, errRecState.expandedOrder, ERR_REC_MAX_CACHE_KEYS);
+      }
+      errRecState.expandedKeysByConv[convKey][cardExpandKey] = true;
+    } else if (errRecState.expandedKeysByConv[convKey]) {
+      delete errRecState.expandedKeysByConv[convKey][cardExpandKey];
+    }
+  }
+
+  function isInfoCardExpanded(convKey, cardExpandKey) {
+    if (!convKey || !cardExpandKey) return false;
+    var map = errRecState.expandedKeysByConv[convKey];
+    return Boolean(map && map[cardExpandKey] === true);
+  }
+
+  function shouldAutoRetryInterruptedSend(params) {
+    var p = params && typeof params === 'object' ? params : {};
+    var cls = p.cls || null;
+    if (!cls || cls.kind !== 'bg_wait_interrupted') return { allow: false, reason: 'not_bg_wait' };
+    if (!p.autoEnabled) return { allow: false, reason: 'auto_disabled' };
+    if (Boolean(p.isHistorical || p.seenBeforeSend)) return { allow: false, reason: 'historical_card' };
+    if (Boolean(p.alreadyHandled)) return { allow: false, reason: 'already_handled' };
+    if (!p.isLatest) return { allow: false, reason: 'not_latest' };
+    if (Boolean(p.isBusy)) return { allow: false, reason: 'conversation_busy' };
+    if (Boolean(p.hasDraft)) return { allow: false, reason: 'draft_active' };
+    var recent = p.recentSend || null;
+    var rawSendText = recent ? String(recent.text || '').trim() : '';
+    if (!recent || recent.retried || !rawSendText) return { allow: false, reason: 'no_recent_send' };
+    var nowTs = Number(p.nowTs || Date.now());
+    var sentAt = Number(recent.at || 0);
+    if (!sentAt || (nowTs - sentAt) > 25000 || nowTs < (sentAt - 2000)) return { allow: false, reason: 'send_expired' };
+    if (/^\//.test(rawSendText)) return { allow: false, reason: 'slash_command' };
+    var normSend = rawSendText.replace(/\s+/g, ' ').trim();
+    var probe = normSend.slice(0, Math.min(24, normSend.length));
+    var ctxNorm = String(p.ctxText || '').replace(/\s+/g, ' ').trim();
+    if (!probe || ctxNorm.indexOf(probe) < 0) return { allow: false, reason: 'preceding_mismatch' };
+    return { allow: true, reason: 'ok', text: rawSendText };
+  }
+
+  function recordRecentDirectSend(panel, rawText) {
+    if (!panel) return;
+    var txt = String(rawText || '').trim();
+    if (!txt || txt.length > 2000 || /^\//.test(txt)) return;
+    var itgt = getInterjectTarget(panel);
+    var tid = String((itgt && itgt.teamId) || '');
+    var cid = String((itgt && itgt.conversationId) || '');
+    var slotId = String((itgt && itgt.slotId) || '');
+    var convKey = tid + '|' + (cid || slotId);
+    if (convKey === '|') return;
+    var sendAt = Date.now();
+    var scroller = findScrollerForPanel(panel);
+    if (scroller) {
+      var existCards = collectChatErrorCards(scroller);
+      for (var ek = 0; ek < existCards.length; ek++) {
+        existCards[ek].__cbSeenAtSend = sendAt;
+      }
+    }
+    errRecState.recentDirectSendByConv[convKey] = {
+      text: txt,
+      at: sendAt,
+      retried: false,
+    };
+    if (errRecState.recentDirectOrder.indexOf(convKey) < 0) errRecState.recentDirectOrder.push(convKey);
+    pruneMapLru(errRecState.recentDirectSendByConv, errRecState.recentDirectOrder, ERR_REC_MAX_CACHE_KEYS);
+    cancelBgRetryCountdown();
+  }
+
+  function executeBgInterruptedResend(opts) {
+    opts = opts || {};
+    var convKey = String(opts.convKey || '');
+    var tid = String(opts.tid || '');
+    var slotId = String(opts.slotId || '');
+    var cid = String(opts.cid || '');
+    var cardExpandKey = String(opts.cardExpandKey || '');
+    var retryText = String(opts.text || '').trim();
+    if (!cid || !retryText || errRecState.inflightByConv[convKey]) return;
+    if (isConversationBusyForModelSwitch(cid, tid, slotId)) return;
+    var recentNow = errRecState.recentDirectSendByConv[convKey];
+    if (recentNow) recentNow.retried = true;
+    delete errRecState.recentDirectSendByConv[convKey];
+    markBgCardRetryState(convKey, cardExpandKey, 'sent');
+    cancelBgRetryCountdown();
+    errRecState.inflightByConv[convKey] = true;
+
+    var sendUrl = (tid && slotId)
+      ? ('/api/teams/' + encodeURIComponent(tid) + '/agents/' + encodeURIComponent(slotId) + '/messages')
+      : ('/api/conversations/' + encodeURIComponent(cid) + '/messages');
+    aionCoreFetch(sendUrl, {
+      method: 'POST',
+      body: JSON.stringify({ content: retryText }),
+    }).then(function () {
+      showToast('直发打断后台等待未送达，已自动补发刚才指令', 2800);
+      setTimeout(function () { refreshLiveActivity(true); }, 1000);
+    }).catch(function (err) {
+      markBgCardRetryState(convKey, cardExpandKey, 'failed');
+      showToast('自动补发失败：' + (err && err.message ? err.message : '请手动重发'), 3000);
+    }).then(function () {
+      delete errRecState.inflightByConv[convKey];
+      var tNow = getActiveLiveTarget();
+      if (tNow && tNow.panel) syncErrorCardRecovery(tNow, readNativeSendBoxRunState(tNow.panel, tNow.key));
+    });
   }
 
   function recordErrAttempt(convKey) {
@@ -21324,6 +21465,7 @@
       var initMap = {};
       for (var mi = 0; mi < cards.length; mi++) {
         initMap[getOrCacheErrorCardFp(cards[mi], readCleanErrorCardText(cards[mi]))] = true;
+        cards[mi].__cbMountedHistCard = true;
       }
       errRecState.seenOnMountByConv[convKey] = initMap;
       errRecState.seenOrder.push(convKey);
@@ -21343,6 +21485,7 @@
       var rawTxt = readCleanErrorCardText(card);
       var ctxTxt = readPrecedingChatText(card, 1200);
       var fp = getOrCacheErrorCardFp(card, rawTxt);
+      var cardExpandKey = fp + '|' + hashErrFingerprint(ctxTxt || '');
       var cls = classifyChatErrorCard(rawTxt, ctxTxt);
       var quotaCacheKey = convKey + '|' + fp;
       if (cls.kind === 'window_quota_limit') {
@@ -21385,7 +21528,10 @@
       }
 
       var isInfoFoldable = Boolean(cls && cls.isInfo);
-      var isUserExpanded = Boolean(isInfoFoldable && card.getAttribute && card.getAttribute('data-cb-err-info-expanded') === '1');
+      if (card.hasAttribute && card.hasAttribute('data-cb-err-info-expanded')) {
+        card.removeAttribute('data-cb-err-info-expanded');
+      }
+      var isUserExpanded = Boolean(isInfoFoldable && isInfoCardExpanded(convKey, cardExpandKey));
       var isFolded = Boolean(isInfoFoldable && !isUserExpanded);
       if (isFolded) {
         if (card.getAttribute('data-cb-err-info-folded') !== '1') card.setAttribute('data-cb-err-info-folded', '1');
@@ -21393,9 +21539,74 @@
         card.removeAttribute('data-cb-err-info-folded');
       }
 
+      var bgRetryMap = errRecState.bgRetriedCardKeysByConv[convKey] || {};
+      var bgRetryState = String(bgRetryMap[cardExpandKey] || '');
+      var isBgRetryingThis = Boolean(errRecState.bgRetryConv === convKey && errRecState.bgRetryCardKey === cardExpandKey && errRecState.bgRetryRemain > 0);
+      if (cls.kind === 'bg_wait_interrupted' && !isBgRetryingThis && !errRecState.bgRetryTimer) {
+        var recentSend = errRecState.recentDirectSendByConv[convKey] || null;
+        var bgDec = shouldAutoRetryInterruptedSend({
+          cls: cls,
+          autoEnabled: autoOn,
+          isHistorical: Boolean(card.__cbMountedHistCard),
+          seenBeforeSend: Boolean(recentSend && card.__cbSeenAtSend === recentSend.at),
+          alreadyHandled: Boolean(alreadyHandled || bgRetryState),
+          isLatest: isLatest,
+          isBusy: isBusyNow,
+          hasDraft: hasDraftNow,
+          recentSend: recentSend,
+          ctxText: ctxTxt,
+          nowTs: Date.now(),
+        });
+        if (bgDec.allow) {
+          errRecState.bgRetryConv = convKey;
+          errRecState.bgRetryCardKey = cardExpandKey;
+          errRecState.bgRetryRemain = 3;
+          errRecState.bgRetryText = bgDec.text;
+          isBgRetryingThis = true;
+          (function (bCard, bKey, bCardKey, bText, bTid, bSlot, bCid, bRecent) {
+            errRecState.bgRetryTimer = setInterval(function () {
+              errRecState.bgRetryRemain -= 1;
+              var paneElNow = bSlot ? document.querySelector('[data-slot-id="' + escapeAttrVal(bSlot) + '"] .sendbox-panel') : null;
+              var liveT = paneElNow
+                ? { tid: bTid, cid: bCid, panel: paneElNow, key: bKey }
+                : getActiveLiveTarget();
+              var liveRun = (liveT && liveT.panel) ? readNativeSendBoxRunState(liveT.panel, liveT.key) : { busy: true };
+              var stillSafe = Boolean(
+                bCard && bCard.isConnected !== false
+                && !hasSubstantialLaterMessage(bCard)
+                && liveT && liveT.key === bKey
+                && isAutoRecoverEnabled()
+                && !liveRun.busy
+                && !(liveActState && liveActState.data && liveActState.data.running && liveActState.data.conversationId === bCid)
+                && !isSendBoxInputDraftActive(liveT.panel)
+                && bRecent && !bRecent.retried
+              );
+              if (!stillSafe) {
+                cancelBgRetryCountdown();
+                delete errRecState.recentDirectSendByConv[bKey];
+                if (liveT && liveT.panel) syncErrorCardsForPane(liveT, liveRun, bSlot, bTid ? document.querySelector('[data-testid="team-tab-bar"]') : null);
+                return;
+              }
+              if (errRecState.bgRetryRemain <= 0) {
+                executeBgInterruptedResend({
+                  convKey: bKey,
+                  tid: bTid,
+                  slotId: bSlot,
+                  cid: bCid,
+                  cardExpandKey: bCardKey,
+                  text: bText,
+                });
+                return;
+              }
+              syncErrorCardsForPane(liveT, liveRun, bSlot, bTid ? document.querySelector('[data-testid="team-tab-bar"]') : null);
+            }, 1000);
+          })(card, convKey, cardExpandKey, bgDec.text, paneTgt.tid, slotId, paneTgt.cid, recentSend);
+        }
+      }
+
       var isCountingThis = (errRecState.countdownFp === fp && errRecState.countdownConv === convKey && errRecState.countdownRemain > 0);
       var box = card.querySelector('[data-cb-err-recovery="1"]');
-      var sig = [fp, cls.kind, isLatest ? '1' : '0', autoOn ? '1' : '0', dec.reason, isBusyNow ? '1' : '0', isCountingThis ? errRecState.countdownRemain : 0, alreadyHandled ? '1' : '0', cls.resumeAfterTs ? Math.floor(Date.now() / 60000) : 0, isFolded ? '1' : '0'].join('|');
+      var sig = [fp, cls.kind, isLatest ? '1' : '0', autoOn ? '1' : '0', dec.reason, isBusyNow ? '1' : '0', isCountingThis ? errRecState.countdownRemain : 0, alreadyHandled ? '1' : '0', cls.resumeAfterTs ? Math.floor(Date.now() / 60000) : 0, isFolded ? '1' : '0', bgRetryState, isBgRetryingThis ? errRecState.bgRetryRemain : 0].join('|');
       if (box && box.getAttribute('data-cb-err-sig') === sig) continue;
       if (!box) {
         box = document.createElement('div');
@@ -21406,6 +21617,17 @@
       box.setAttribute('data-cb-err-sig', sig);
       if (isFolded) {
         var foldNotice = buildInfoFoldNotice(cls, isLatest, isBusyNow);
+        if (isBgRetryingThis) {
+          foldNotice = {
+            tag: '非故障提示',
+            text: '上一轮后台等待被打断，' + errRecState.bgRetryRemain + ' 秒后若未接续将自动补发刚才指令',
+          };
+        } else if (bgRetryState === 'sent') {
+          foldNotice = {
+            tag: '非故障提示',
+            text: '上一轮后台等待被打断，已自动补发刚才指令',
+          };
+        }
         box.className = 'cb-err-rec-bar is-info is-folded';
         box.innerHTML = '';
         var foldMain = document.createElement('div');
@@ -21419,20 +21641,37 @@
         foldTxt.title = foldNotice.text;
         foldMain.appendChild(foldTag);
         foldMain.appendChild(foldTxt);
+        box.appendChild(foldMain);
+        if (isBgRetryingThis) {
+          var cancelBgBtn = document.createElement('button');
+          cancelBgBtn.type = 'button';
+          cancelBgBtn.className = 'cb-err-rec-fold-btn';
+          cancelBgBtn.setAttribute('data-cb-err-bg-retry-cancel', '1');
+          cancelBgBtn.textContent = '取消补发';
+          (function (bKey, bCardKey, cTgt, cRun, cSlot) {
+            cancelBgBtn.addEventListener('click', function (ev) {
+              ev.stopPropagation();
+              cancelBgRetryCountdown();
+              delete errRecState.recentDirectSendByConv[bKey];
+              markBgCardRetryState(bKey, bCardKey, 'cancelled');
+              showToast('已取消本次自动补发', 1800);
+              syncErrorCardsForPane(cTgt, cRun, cSlot, barDom);
+            });
+          })(convKey, cardExpandKey, paneTgt, paneNativeRun, slotId);
+          box.appendChild(cancelBgBtn);
+        }
         var expandBtn = document.createElement('button');
         expandBtn.type = 'button';
         expandBtn.className = 'cb-err-rec-fold-btn';
         expandBtn.setAttribute('data-cb-err-fold-toggle', 'expand');
         expandBtn.textContent = '展开详情';
-        (function (cCard, cTgt, cRun, cSlot) {
+        (function (cKey, cExpandKey, cTgt, cRun, cSlot) {
           expandBtn.addEventListener('click', function (ev) {
             ev.stopPropagation();
-            if (cCard.setAttribute) cCard.setAttribute('data-cb-err-info-expanded', '1');
-            if (cCard.removeAttribute) cCard.removeAttribute('data-cb-err-info-folded');
+            setInfoCardExpanded(cKey, cExpandKey, true);
             syncErrorCardsForPane(cTgt, cRun, cSlot, barDom);
           });
-        })(card, paneTgt, paneNativeRun, slotId);
-        box.appendChild(foldMain);
+        })(convKey, cardExpandKey, paneTgt, paneNativeRun, slotId);
         box.appendChild(expandBtn);
         continue;
       }
@@ -21478,7 +21717,7 @@
           acts.appendChild(swBtn);
         }
 
-        if (cTid && cSlot && !isLatest) {
+        if (cTid && cSlot && !isLatest && !cardCls.isInfo) {
           var curTabEl = barDom ? barDom.querySelector('[data-testid="team-tab-' + escapeAttrVal(cSlot) + '"]') : null;
           var curRoleAttr = curTabEl ? String(curTabEl.getAttribute('data-team-tab-role') || '').toLowerCase() : '';
           var isCurTabLeader = (curRoleAttr === 'leader' || curRoleAttr === 'lead');
@@ -21524,31 +21763,33 @@
           acts.appendChild(cancelBtn);
         }
 
-        var toggleBtn = document.createElement('button');
-        toggleBtn.type = 'button';
-        toggleBtn.className = 'cb-err-rec-btn';
-        toggleBtn.textContent = autoOn ? '暂停自动续跑' : '开启自动续跑';
-        toggleBtn.addEventListener('click', function (ev) {
-          ev.stopPropagation();
-          setAutoRecoverEnabled(!autoOn);
-          if (autoOn) cancelErrRecCountdown();
-          showToast(autoOn ? '已暂停异常自动续跑' : '已开启异常自动续跑（5 秒安全倒计时）', 2200);
-          syncErrorCardsForPane(cTgt, cRun, cSlot, barDom);
-        });
-        acts.appendChild(toggleBtn);
+        if (!cardCls.isInfo) {
+          var toggleBtn = document.createElement('button');
+          toggleBtn.type = 'button';
+          toggleBtn.className = 'cb-err-rec-btn';
+          toggleBtn.textContent = autoOn ? '暂停自动续跑' : '开启自动续跑';
+          toggleBtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            setAutoRecoverEnabled(!autoOn);
+            if (autoOn) cancelErrRecCountdown();
+            showToast(autoOn ? '已暂停异常自动续跑' : '已开启异常自动续跑（5 秒安全倒计时）', 2200);
+            syncErrorCardsForPane(cTgt, cRun, cSlot, barDom);
+          });
+          acts.appendChild(toggleBtn);
+        }
         if (isInfoFoldable) {
           var collapseBtn = document.createElement('button');
           collapseBtn.type = 'button';
           collapseBtn.className = 'cb-err-rec-btn';
           collapseBtn.setAttribute('data-cb-err-fold-toggle', 'collapse');
           collapseBtn.textContent = '收起提示';
-          (function (cCard) {
+          (function (ckeyArg, cExpandArg) {
             collapseBtn.addEventListener('click', function (ev) {
               ev.stopPropagation();
-              if (cCard.removeAttribute) cCard.removeAttribute('data-cb-err-info-expanded');
+              setInfoCardExpanded(ckeyArg, cExpandArg, false);
               syncErrorCardsForPane(cTgt, cRun, cSlot, barDom);
             });
-          })(card);
+          })(cKey, cardExpandKey);
           acts.appendChild(collapseBtn);
         }
       })(fp, cls, dec.switchModel, paneTgt.tid, slotId, paneTgt.cid, convKey, paneTgt, paneNativeRun);
@@ -21642,6 +21883,7 @@
     }
     if (totalCards === 0) {
       cancelErrRecCountdown();
+      cancelBgRetryCountdown();
     }
   }
 
@@ -22733,6 +22975,7 @@
 
   function sendInterruptNow(panel) {
     if (!panel) return false;
+    recordRecentDirectSend(panel, readSendBoxText(panel));
     var intBtn = findInterruptSendBtn(panel);
     if (intBtn) {
       safeBypassClick(intBtn);
@@ -23268,6 +23511,7 @@
         return;
       }
       if (sendBtn && !sendBtn.disabled) {
+        recordRecentDirectSend(panel, rawText);
         safeBypassClick(sendBtn);
         if (enableEfficiencyViz) setTimeout(function () { refreshLiveActivity(true); }, 250);
       }
@@ -23326,6 +23570,7 @@
               label: '打断直发',
               variant: 'warn',
               onClick: function () {
+                recordRecentDirectSend(panel, intent.cleanText || rawText);
                 triggerLatestQueuedItemNow(panel, beforeQueue, function (ok) {
                   if (!ok) {
                     showToast('未找到待发队列项，可直接点发送', 1800);
@@ -23437,8 +23682,13 @@
             ev.preventDefault();
             ev.stopPropagation();
             triggerPreferredSend(panel);
-          } else if (enableEfficiencyViz) {
-            setTimeout(function () { refreshLiveActivity(true); }, 250);
+          } else {
+            if (!isSendBoxBusy(panel) && hasSendBoxInputContent(panel)) {
+              recordRecentDirectSend(panel, readSendBoxText(panel));
+            }
+            if (enableEfficiencyViz) {
+              setTimeout(function () { refreshLiveActivity(true); }, 250);
+            }
           }
         } else if (hasMod && !ev.altKey && !ev.shiftKey && isSendBoxBusy(panel) && prefs.followUpMode === 'queue') {
           setTimeout(function () { ensureQueueAutoMode(panel, 0); }, 0);
@@ -23470,7 +23720,13 @@
       var clickShouldIntercept = isSendBoxBusy(panel)
         || isBtwSlashInput(readSendBoxText(panel))
         || shouldInterceptIdleTeamProgress(panel, clickPrefs);
-      if (!clickShouldIntercept) return;
+      if (!clickShouldIntercept) {
+        var passBtn = panel.querySelector('[data-testid="sendbox-send-btn"]');
+        if (passBtn && !passBtn.disabled) {
+          recordRecentDirectSend(panel, readSendBoxText(panel));
+        }
+        return;
+      }
       var realBtn = panel.querySelector('[data-testid="sendbox-send-btn"]');
       if (realBtn && target === realBtn && realBtn.disabled && !panel.classList.contains('cb-sb-busy-ready')) return;
       ev.preventDefault();
