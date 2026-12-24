@@ -19,6 +19,7 @@ const BG_TASK_DESC_RE = /Task Description:\s*([^\r\n]+)/i;
 const BG_TASK_TIMER_RE = /^Timer:\s*(\d+)\s*s\b/i;
 const BG_TASK_SENDER_RE = /\[Message\][^\r\n]*\bsender=([A-Za-z0-9_/-]+)\b/i;
 const BG_STILL_RUNNING_RE = /\bis still running\b|still running/i;
+const BG_ALL_STOPPED_RE = /All your subagents and background tasks have been stopped/i;
 const BG_EXIT_CODE_RE = /exit\s*code[:\s]+(-?\d+)/i;
 const transcriptParseCache = new Map();
 const fullPlanHydrateCache = new Map();
@@ -745,6 +746,7 @@ function readAntigravityTranscriptTail(sessionId, opts = {}) {
   const toolSummariesByStep = {};
   const bgTasksMap = new Map();
   let lastRunCmdSummary = '';
+  let lastBgAllStoppedAt = 0;
   let latestModel = '';
   let latestCacheTokens = 0;
   let latestFocus = null;
@@ -809,9 +811,12 @@ function readAntigravityTranscriptTail(sessionId, opts = {}) {
         const isTimer = Boolean(mTimer);
         const timerSec = mTimer ? Number(mTimer[1] || 0) : (prev && Number(prev.timerSec || 0)) || 0;
         const timerDesc = descStr.replace(/^Timer:\s*\d+\s*s,?\s*(?:Prompt:\s*)?/i, '').trim();
+        const descSummary = descStr ? summarizeCommandText(descStr) : '';
         const taskLabel = isTimer
           ? compactText(timerDesc || descStr, 80)
-          : ((prev && prev.task) || lastRunCmdSummary || compactText(descStr, 80) || '后台命令执行');
+          : ((prev && prev.task && prev.task !== '后台命令执行')
+            ? prev.task
+            : (descSummary || lastRunCmdSummary || compactText(descStr, 80) || '后台命令执行'));
         bgTasksMap.set(tid, {
           id: tid,
           kind: 'background',
@@ -849,6 +854,19 @@ function readAntigravityTranscriptTail(sessionId, opts = {}) {
       } else if (obj.type === 'SYSTEM_MESSAGE') {
         if (txt.includes('Plan mode is on') || txt.includes('[plan review]')) {
           sawPlanProtocol = true;
+        }
+        if (BG_ALL_STOPPED_RE.test(txt)) {
+          if (at > lastBgAllStoppedAt) lastBgAllStoppedAt = at;
+          for (const [btId, btEntry] of bgTasksMap.entries()) {
+            if (btEntry && btEntry.status === 'running' && (!at || !btEntry.startedAt || btEntry.startedAt <= at + 2000)) {
+              bgTasksMap.set(btId, {
+                ...btEntry,
+                status: 'cancelled',
+                updatedAt: at || btEntry.updatedAt || 0,
+                outputPreview: btEntry.outputPreview || '服务重启，后台任务已停止',
+              });
+            }
+          }
         }
         const mSender = txt.match(BG_TASK_SENDER_RE);
         if (mSender && mSender[1] && !BG_STILL_RUNNING_RE.test(txt)) {
@@ -1020,6 +1038,7 @@ function readAntigravityTranscriptTail(sessionId, opts = {}) {
     thinkingList: thinkingList.slice(-8).reverse(),
     timelineThinking: thinkingList.slice(-16),
     bgTasks: Array.from(bgTasksMap.values()),
+    lastBgAllStoppedAt,
   };
   let fullSig = '0:0';
   try {
@@ -1398,6 +1417,7 @@ module.exports = {
   BG_TASK_TIMER_RE,
   BG_TASK_SENDER_RE,
   BG_STILL_RUNNING_RE,
+  BG_ALL_STOPPED_RE,
   BG_EXIT_CODE_RE,
   STATE_MARKER_RE,
   VALID_STATE_MARKERS,

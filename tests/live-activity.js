@@ -1348,6 +1348,7 @@ async function main() {
   testOrphanedPendingToolAndLocalJobSettledAfterReplyAndCrash();
   testCancelSoftWaitAndLargeWindowPct();
   testLongRunningToolBgTaskAndGenMapRosterParity();
+  testServerRestartAndCrossTurnZombieBgCleanup();
   await testHttpActivityEndpoint();
   console.log(JSON.stringify({ ok: true, suite: 'live-activity' }));
 }
@@ -3247,6 +3248,166 @@ function testLongRunningToolBgTaskAndGenMapRosterParity() {
     try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 }); } catch { /* ignore */ }
   }
   console.log('long-running tool, bgTask & genMap roster parity: ok');
+}
+
+function testServerRestartAndCrossTurnZombieBgCleanup() {
+  const parsers = require('../server/live-activity/parsers');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'cb-live-bgstop-'));
+  const dbPath = path.join(base, 'aionui-backend.db');
+  const brainRoot = path.join(base, 'brain');
+  fs.mkdirSync(brainRoot, { recursive: true });
+  try {
+    const now = Date.now();
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversations (id TEXT PRIMARY KEY, name TEXT, type TEXT, status TEXT, extra TEXT, updated_at INTEGER);
+      CREATE TABLE acp_session (conversation_id TEXT PRIMARY KEY, agent_id TEXT, session_id TEXT, session_status TEXT, session_config TEXT);
+      CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT, msg_id TEXT, type TEXT, position TEXT, hidden INTEGER DEFAULT 0, content TEXT, created_at INTEGER);
+      CREATE TABLE teams (id TEXT PRIMARY KEY, name TEXT, workspace TEXT, agents TEXT, updated_at INTEGER);
+    `);
+    const insConv = db.prepare('INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?)');
+    const insAcp = db.prepare('INSERT INTO acp_session VALUES (?, ?, ?, ?, ?)');
+    const insTeam = db.prepare('INSERT INTO teams VALUES (?, ?, ?, ?, ?)');
+    const insMsg = db.prepare('INSERT INTO messages (id, conversation_id, msg_id, type, position, hidden, content, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)');
+
+    // 1. server restart 系统广播清理 + Task Description 优先于并发 lastRunCmdSummary
+    const sidRestart = 'sid-bg-restart';
+    const restartLogDir = path.join(brainRoot, sidRestart, '.system_generated', 'logs');
+    fs.mkdirSync(restartLogDir, { recursive: true });
+    fs.writeFileSync(path.join(restartLogDir, 'transcript.jsonl'), `${[
+      JSON.stringify({ step_index: 1, type: 'USER_INPUT', created_at: new Date(now - 1500000).toISOString(), content: '运行录制自检' }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 1495000).toISOString(),
+        tool_calls: [
+          { name: 'run_command', arguments: { CommandLine: 'python launch_self_test.py' } },
+          { name: 'run_command', arguments: { CommandLine: 'aionui-helper team read-messages' } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'GENERIC',
+        created_at: new Date(now - 1490000).toISOString(),
+        content: `Tool is running as a background task with task id: ${sidRestart}/task-6363\nTask Description: python launch_self_test.py --self-test`,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: 'SYSTEM_MESSAGE',
+        created_at: new Date(now - 1470000).toISOString(),
+        content: 'The following is a <SYSTEM_MESSAGE>.\n[Notice] All your subagents and background tasks have been stopped due to server restart.',
+      }),
+      JSON.stringify({ step_index: 5, type: 'USER_INPUT', created_at: new Date(now - 60000).toISOString(), content: '继续下一轮' }),
+    ].join('\n')}\n`, 'utf8');
+
+    const trParsed = parsers.readAntigravityTranscriptTail(sidRestart, { antigravityBrainRoot: brainRoot });
+    assert.ok(trParsed && trParsed.lastBgAllStoppedAt > 0, 'lastBgAllStoppedAt must be recorded');
+    const t6363Parsed = (trParsed.bgTasks || []).find((bt) => bt.id === `${sidRestart}/task-6363`);
+    assert.ok(t6363Parsed, 'task-6363 must be parsed from transcript');
+    assert.equal(t6363Parsed.status, 'cancelled', 'server restart broadcast must cancel task-6363');
+    assert.ok(String(t6363Parsed.task || '').includes('launch_self_test.py'), `task label must prefer Task Description over concurrent read-messages, got: ${t6363Parsed.task}`);
+
+    insConv.run('rs-lead', 'VPS Claude', 'acp', 'finished', JSON.stringify({ backend: 'custom', teamId: 't-rs1' }), now - 1500000);
+    insConv.run('rs-mate', 'Antigravity', 'antigravity', 'finished', JSON.stringify({ backend: 'antigravity', teamId: 't-rs1' }), now - 1490000);
+    insAcp.run('rs-mate', 'a9', sidRestart, 'idle', '{}');
+    insTeam.run('t-rs1', '重启清理团队', base, JSON.stringify([
+      { slot_id: 's-rs-l', conversation_id: 'rs-lead', name: 'VPS Claude', role: 'lead', backend: 'custom' },
+      { slot_id: 's-rs-m', conversation_id: 'rs-mate', name: 'Antigravity', role: 'teammate', backend: 'antigravity' },
+    ]), now - 60000);
+    insMsg.run('rs-lm1', 'rs-lead', 'rs-lm1', 'text', 'left', JSON.stringify({ content: '已派单' }), now - 1500000);
+    insMsg.run('rs-mu1', 'rs-mate', 'rs-mu1', 'text', 'right', JSON.stringify({ content: '继续下一轮' }), now - 60000);
+    // Simulate stale SQLite tool_call that started task-6363 before server restart
+    insMsg.run('rs-mt1', 'rs-mate', 'rs-mt1', 'tool_call', 'left', JSON.stringify({
+      call_id: 'rs-c1', name: 'run_command', status: 'completed',
+      args: { CommandLine: 'python launch_self_test.py' },
+      output: `Tool is running as a background task with task id: ${sidRestart}/task-6363`,
+    }), now - 1490000);
+
+    // 2. 跨轮 >15 分钟僵尸 shell bgTask 清理，同时保留本轮 6 分钟活跃后台任务
+    const sidZombie = 'sid-bg-zombie';
+    const zombieLogDir = path.join(brainRoot, sidZombie, '.system_generated', 'logs');
+    fs.mkdirSync(zombieLogDir, { recursive: true });
+    fs.writeFileSync(path.join(zombieLogDir, 'transcript.jsonl'), `${[
+      JSON.stringify({ step_index: 1, type: 'USER_INPUT', created_at: new Date(now - 1300000).toISOString(), content: '上一轮任务' }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'GENERIC',
+        created_at: new Date(now - 1200000).toISOString(),
+        content: `Tool is running as a background task with task id: ${sidZombie}/task-old\nTask Description: python old_zombie_job.py`,
+      }),
+      JSON.stringify({ step_index: 3, type: 'USER_INPUT', created_at: new Date(now - 400000).toISOString(), content: '新一轮任务' }),
+      JSON.stringify({
+        step_index: 4,
+        type: 'GENERIC',
+        created_at: new Date(now - 360000).toISOString(),
+        content: `Tool is running as a background task with task id: ${sidZombie}/task-fresh\nTask Description: python active_job.py`,
+      }),
+    ].join('\n')}\n`, 'utf8');
+    insConv.run('zb-lead', 'VPS Claude', 'acp', 'finished', JSON.stringify({ backend: 'custom', teamId: 't-zb1' }), now - 400000);
+    insConv.run('zb-mate', 'Antigravity', 'antigravity', 'finished', JSON.stringify({ backend: 'antigravity', teamId: 't-zb1' }), now - 360000);
+    insAcp.run('zb-mate', 'a9', sidZombie, 'idle', '{}');
+    insTeam.run('t-zb1', '跨轮僵尸团队', base, JSON.stringify([
+      { slot_id: 's-zb-l', conversation_id: 'zb-lead', name: 'VPS Claude', role: 'lead', backend: 'custom' },
+      { slot_id: 's-zb-m', conversation_id: 'zb-mate', name: 'Antigravity', role: 'teammate', backend: 'antigravity' },
+    ]), now - 360000);
+    insMsg.run('zb-mu1', 'zb-mate', 'zb-mu1', 'text', 'right', JSON.stringify({ content: '上一轮任务' }), now - 1300000);
+    insMsg.run('zb-mt1', 'zb-mate', 'zb-mt1', 'tool_call', 'left', JSON.stringify({
+      call_id: 'zb-c1', name: 'run_command', status: 'completed',
+      args: { CommandLine: 'python old_zombie_job.py' },
+      output: `Tool is running as a background task with task id: ${sidZombie}/task-old`,
+    }), now - 1200000);
+    insMsg.run('zb-mu2', 'zb-mate', 'zb-mu2', 'text', 'right', JSON.stringify({ content: '新一轮任务' }), now - 400000);
+    insMsg.run('zb-mt2', 'zb-mate', 'zb-mt2', 'tool_call', 'left', JSON.stringify({
+      call_id: 'zb-c2', name: 'run_command', status: 'completed',
+      args: { CommandLine: 'python active_job.py' },
+      output: `Tool is running as a background task with task id: ${sidZombie}/task-fresh`,
+    }), now - 360000);
+    db.close();
+
+    const snapRestartSelf = liveReader.readConversationLiveActivity({
+      teamId: 't-rs1', conversationId: 'rs-mate', uiBusy: null,
+      aionUiDbPath: dbPath, antigravityBrainRoot: brainRoot, now, skipTeamRolesConfig: true,
+    });
+    const w6363 = (snapRestartSelf.workers || []).find((w) => w.id === `${sidRestart}/task-6363`);
+    assert.ok(!w6363 || w6363.status === 'cancelled', 'cross-turn task-6363 must be absent or cancelled after server restart');
+    assert.equal(snapRestartSelf.workers.some((w) => w.id === `${sidRestart}/task-6363` && w.status === 'running'), false);
+    const snapRestartLead = liveReader.readConversationLiveActivity({
+      teamId: 't-rs1', conversationId: 'rs-lead', uiBusy: false,
+      aionUiDbPath: dbPath, antigravityBrainRoot: brainRoot, now, skipTeamRolesConfig: true,
+    });
+    const rsMate = snapRestartLead.teamRoster.find((r) => r.conversationId === 'rs-mate');
+    assert.notEqual(rsMate.state, 'working', 'restarted/cancelled task-6363 must not pull teamRoster back to working');
+
+    // 1b. 本轮内（无新 USER_INPUT）发生 server restart：即使 SQLite 有 tool_call 行也必须收敛为 cancelled
+    const dbSame = new DatabaseSync(dbPath);
+    dbSame.prepare('INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?)').run('rs-same', 'Antigravity', 'antigravity', 'finished', JSON.stringify({ backend: 'antigravity', teamId: 't-rs1' }), now - 1470000);
+    dbSame.prepare('INSERT INTO acp_session VALUES (?, ?, ?, ?, ?)').run('rs-same', 'a9', sidRestart, 'idle', '{}');
+    dbSame.prepare('INSERT INTO messages (id, conversation_id, msg_id, type, position, hidden, content, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)').run('rs-smu1', 'rs-same', 'rs-smu1', 'text', 'right', JSON.stringify({ content: '运行录制自检' }), now - 1500000);
+    dbSame.prepare('INSERT INTO messages (id, conversation_id, msg_id, type, position, hidden, content, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)').run('rs-smt1', 'rs-same', 'rs-smt1', 'tool_call', 'left', JSON.stringify({
+      call_id: 'rs-sc1', name: 'run_command', status: 'completed',
+      args: { CommandLine: 'python launch_self_test.py' },
+      output: `Tool is running as a background task with task id: ${sidRestart}/task-6363`,
+    }), now - 1490000);
+    dbSame.close();
+    const snapRestartSame = liveReader.readConversationLiveActivity({
+      teamId: 't-rs1', conversationId: 'rs-same', uiBusy: null,
+      aionUiDbPath: dbPath, antigravityBrainRoot: brainRoot, now, skipTeamRolesConfig: true,
+    });
+    const wSame6363 = (snapRestartSame.workers || []).find((w) => w.id === `${sidRestart}/task-6363`);
+    assert.ok(wSame6363 && wSame6363.status === 'cancelled', 'same-turn task-6363 must settle to cancelled even with SQLite tool_call row');
+
+    const snapZombieSelf = liveReader.readConversationLiveActivity({
+      teamId: 't-zb1', conversationId: 'zb-mate', uiBusy: true,
+      aionUiDbPath: dbPath, antigravityBrainRoot: brainRoot, now, skipTeamRolesConfig: true,
+    });
+    const wOld = (snapZombieSelf.workers || []).find((w) => w.id === `${sidZombie}/task-old`);
+    const wFresh = (snapZombieSelf.workers || []).find((w) => w.id === `${sidZombie}/task-fresh`);
+    assert.ok(wOld && wOld.status === 'completed', 'cross-turn >15m zombie shell task must settle to completed even when uiBusy=true');
+    assert.ok(wFresh && wFresh.status === 'running', 'current-turn 6m active shell task must remain running');
+  } finally {
+    try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 }); } catch { /* ignore */ }
+  }
+  console.log('server restart broadcast & cross-turn zombie bgTask cleanup: ok');
 }
 
 main().catch((err) => {

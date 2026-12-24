@@ -1906,9 +1906,12 @@ function readConversationLiveActivity({ conversationId = '', teamId = '', uiBusy
     const turnSettledIdle = !convRunning && !acpRunning && uiBusyVal !== true;
     const turnSoftCancelled = latestSoftCancelAt > 0 && latestSoftCancelAt >= lastAssistantTextAt && latestSoftCancelAt >= lastToolAt;
     const turnSoftInterrupted = latestSoftInterruptAt > 0 && latestSoftInterruptAt >= lastAssistantTextAt && latestSoftInterruptAt >= lastToolAt;
+    const lastBgAllStoppedAt = Number((transcriptData && transcriptData.lastBgAllStoppedAt) || 0);
     const hasActiveBgOrJob = Array.from(state.workersMap.values()).some((w) => {
       if (!w || w.status !== 'running') return false;
+      const wStartCheck = Number(w.startedAt || w.updatedAt || 0);
       if (w.kind === 'subagent' && w.asyncBackground) {
+        if (lastBgAllStoppedAt > 0 && wStartCheck > 0 && wStartCheck <= lastBgAllStoppedAt + 2000) return false;
         const wAt = Number(w.updatedAt || w.startedAt || 0);
         return wAt > 0 && (now - Math.max(wAt, latestObservedAt || 0)) <= 90000;
       }
@@ -1918,6 +1921,7 @@ function readConversationLiveActivity({ conversationId = '', teamId = '', uiBusy
         return !timerExceeded;
       }
       if (w.kind === 'background' && w.subType === 'shell') {
+        if (lastBgAllStoppedAt > 0 && wStartCheck > 0 && wStartCheck <= lastBgAllStoppedAt + 2000) return false;
         const wAt = Number(w.updatedAt || w.startedAt || 0);
         return wAt > 0 && (now - wAt) <= 900000 && !(lastAssistantTextAt > wAt + 1000);
       }
@@ -1972,6 +1976,16 @@ function readConversationLiveActivity({ conversationId = '', teamId = '', uiBusy
     const teamParallelWorkers = readTeamParallelWorkers(db, effectiveTeamId, cid, turnStartedAt, opts);
     const timerRefAt = Math.max(latestObservedAt, turnStartedAt, 0);
     const workersAll = Array.from(state.workersMap.values()).concat(teamParallelWorkers).map((w) => {
+      if (w && (w.kind === 'background' || w.kind === 'subagent') && w.status === 'running' && !w.isLocalJob) {
+        const wStartStopped = Number(w.startedAt || w.updatedAt || 0);
+        if (lastBgAllStoppedAt > 0 && wStartStopped > 0 && wStartStopped <= lastBgAllStoppedAt + 2000) {
+          return {
+            ...w,
+            status: 'cancelled',
+            outputPreview: w.outputPreview || '服务重启，后台任务已停止',
+          };
+        }
+      }
       if (w && w.kind === 'background' && w.status === 'running' && w.subType === 'timer') {
         const wStart = Number(w.startedAt || w.updatedAt || 0);
         const timerExceeded = timerRefAt > 0 && wStart > 0 && (timerRefAt - wStart) > ((Number(w.timerSec || 60) * 1000) + 20000);
@@ -1981,6 +1995,32 @@ function readConversationLiveActivity({ conversationId = '', teamId = '', uiBusy
             ...w,
             status: 'completed',
             outputPreview: w.outputPreview || '定时等待已结束',
+          };
+        }
+      }
+      if (w && w.kind === 'background' && w.status === 'running' && w.subType !== 'timer' && !w.isLocalJob) {
+        const wStart = Number(w.startedAt || w.updatedAt || 0);
+        const wAt = Number(w.updatedAt || w.startedAt || 0);
+        const crossedTurn = turnStartedAt > 0 && wStart > 0 && turnStartedAt > (wStart + 5000);
+        if (latestSoftCancelAt > 0 && wStart > 0 && latestSoftCancelAt > wStart) {
+          return {
+            ...w,
+            status: 'cancelled',
+            outputPreview: w.outputPreview || '已随手动停止取消',
+          };
+        }
+        if (lastTipsErrorAt > 0 && wStart > 0 && lastTipsErrorAt > wStart && (turnStartedAt > lastTipsErrorAt || lastToolAt > lastTipsErrorAt)) {
+          return {
+            ...w,
+            status: 'error',
+            outputPreview: w.outputPreview || '任务因连接异常中断',
+          };
+        }
+        if (crossedTurn && wAt > 0 && (now - wAt) > 900000) {
+          return {
+            ...w,
+            status: 'completed',
+            outputPreview: w.outputPreview || '上轮后台任务已结束',
           };
         }
       }

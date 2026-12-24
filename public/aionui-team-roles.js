@@ -14852,6 +14852,57 @@
     }
   }
 
+  function computeStallWarnMinutes(opts) {
+    var o = opts && typeof opts === 'object' ? opts : {};
+    var nowMs = Number(o.now || Date.now());
+    var phase = String(o.phase || '');
+    var activeAct = o.activeAct || null;
+    var runningNonMate = Array.isArray(o.runningNonMate) ? o.runningNonMate : [];
+    var actions = Array.isArray(o.actions) ? o.actions : [];
+    var turnStartedAt = Number(o.turnStartedAt || 0);
+    var phaseStartedAt = Number(o.phaseStartedAt || 0);
+    var thresholdMs = Number(o.thresholdMs || 600000);
+    if (!activeAct && (phase === 'thinking' || phase === 'planning')) {
+      return 0;
+    }
+    if (activeAct) {
+      var actStart = Number(activeAct.startedAt || activeAct.at || 0);
+      if (actStart <= 0) return 0;
+      var actElapsed = Math.max(0, nowMs - actStart);
+      return actElapsed >= thresholdMs ? Math.floor(actElapsed / 60000) : 0;
+    }
+    if (runningNonMate.length > 0) {
+      var curWorkers = [];
+      for (var i = 0; i < runningNonMate.length; i += 1) {
+        var wk = runningNonMate[i];
+        if (!wk) continue;
+        var wStart = Number(wk.startedAt || wk.updatedAt || 0);
+        if (!turnStartedAt || !wStart || wStart >= turnStartedAt - 5000) {
+          curWorkers.push(wk);
+        }
+      }
+      if (!curWorkers.length) return 0;
+      var latestActAt = 0;
+      for (var ai = 0; ai < actions.length; ai += 1) {
+        var actItem = actions[ai];
+        if (!actItem) continue;
+        var aTs = Number(actItem.at || actItem.startedAt || 0);
+        if (aTs > latestActAt) latestActAt = aTs;
+      }
+      var recentAt = Math.max(latestActAt, phaseStartedAt);
+      if (recentAt > 0 && (nowMs - recentAt) < thresholdMs) {
+        return 0;
+      }
+      var wRef = Number(curWorkers[0].updatedAt || curWorkers[0].startedAt || 0);
+      var refTs = Math.max(wRef, recentAt);
+      if (refTs > 0 && (nowMs - refTs) >= thresholdMs) {
+        return Math.floor((nowMs - refTs) / 60000);
+      }
+      return 0;
+    }
+    return 0;
+  }
+
   function syncFlowLiveStatus(d, tgt) {
     if (!enableEfficiencyViz || !d || !tgt || !tgt.panel) {
       removeFlowLiveStatus();
@@ -15031,9 +15082,16 @@
       }
 
       pStartTs = Number(d.phaseStartedAt || d.startedAt || 0);
-      var actStartTs = activeAct ? Number(activeAct.startedAt || pStartTs || 0) : (runningNonMate.length ? Number(runningNonMate[0].startedAt || pStartTs || 0) : pStartTs);
-      var stalledMs = (actStartTs > 0 && (activeAct || runningNonMate.length > 0)) ? Math.max(0, Date.now() - actStartTs) : 0;
-      stallWarnMin = stalledMs >= 600000 ? Math.floor(stalledMs / 60000) : 0;
+      stallWarnMin = computeStallWarnMinutes({
+        now: Date.now(),
+        phase: String(d.phase || ''),
+        activeAct: activeAct,
+        runningNonMate: runningNonMate,
+        actions: actions,
+        turnStartedAt: Number(d.startedAt || 0),
+        phaseStartedAt: pStartTs,
+        thresholdMs: 600000,
+      });
       hasClickThink = Boolean(latestThText);
       isThinkOpen = Boolean(hasClickThink && liveActState.flowLiveThinkOpen);
     } else if (flowMode === 'waiting') {
