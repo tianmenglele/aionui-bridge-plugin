@@ -1,0 +1,48 @@
+{
+  "name": "aionui-bridge-plugin",
+  "version": "1.0.0",
+  "description": "Standalone enhancement plugin for AionUi (media player, paste/UI patches, team roles, live activity hub, model routing, DB slim, side-question, optional ClaudeBridge host integration)",
+  "license": "MIT",
+  "author": "ClaudeBridge Contributors",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tianmenglele/aionui-bridge-plugin.git"
+  },
+  "homepage": "https://github.com/tianmenglele/aionui-bridge-plugin",
+  "bugs": {
+    "url": "https://github.com/tianmenglele/aionui-bridge-plugin/issues"
+  },
+  "keywords": [
+    "aionui",
+    "plugin",
+    "electron",
+    "acp",
+    "claudebridge"
+  ],
+  "type": "commonjs",
+  "main": "index.js",
+  "files": [
+    "bin/",
+    "public/",
+    "scripts/",
+    "server/",
+    "index.js",
+    "package.json",
+    "manifest.json",
+    "aion-extension.json",
+    "README.md",
+    "README.en.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node bin/plugin-server.js",
+    "check": "node scripts/syntax-check.js",
+    "test": "node tests/run-all.js"
+  },
+  "dependencies": {}
+}

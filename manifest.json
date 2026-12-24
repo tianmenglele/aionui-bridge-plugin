@@ -1,0 +1,26 @@
+{
+  "id": "aionui-bridge-plugin",
+  "name": "AionUi Bridge Plugin",
+  "version": "1.0.0",
+  "description": "Standalone enhancement plugin for AionUi: media inline player, gallery & paste fixes, live team roles & activity hub, model routing, DB slimming, side-question interject, quota widget, and optional 5G mTLS remote access via ClaudeBridge.",
+  "minHostVersion": "1.1.0",
+  "entry": "index.js",
+  "standaloneEntry": "bin/plugin-server.js",
+  "aionExtension": "aion-extension.json",
+  "features": [
+    "mediaInlinePlayer",
+    "galleryLightbox",
+    "imageCopyDownload",
+    "universalPaste",
+    "contextMenu",
+    "composerPrefs",
+    "quotaWidget",
+    "pathCompat",
+    "quitRelaunchFix",
+    "compactTeamTabs",
+    "projectFolders",
+    "agentConnectButtons",
+    "teamRolesPanel",
+    "efficiencyViz"
+  ]
+}

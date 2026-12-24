@@ -1,0 +1,20 @@
+{
+  "$comment": "Optional AionHub spec v0 ACP adapter manifest. Note: AionHub v0 only covers contributes.acpAdapters; renderer/main/preload enhancements are provided by the companion patcher and HTTP sidecar in this package.",
+  "name": "aionui-bridge-plugin",
+  "displayName": "AionUi Bridge Plugin",
+  "version": "1.0.0",
+  "description": "ClaudeBridge ACP adapter registration manifest for AionUi (pair with ClaudeBridge or standalone plugin server).",
+  "contributes": {
+    "acpAdapters": [
+      {
+        "id": "claudebridge-acp",
+        "name": "ClaudeBridge ACP",
+        "description": "Privacy-shielded ACP stdio bridge (configure command via ClaudeBridge /modules one-click sync).",
+        "command": "node",
+        "args": [
+          "bin/acp-stdio-proxy-entry.js"
+        ]
+      }
+    ]
+  }
+}
