@@ -1347,6 +1347,7 @@ async function main() {
   testDeepTurnWindowAsyncSubagentsAndLocalJobs();
   testOrphanedPendingToolAndLocalJobSettledAfterReplyAndCrash();
   testCancelSoftWaitAndLargeWindowPct();
+  testLongRunningToolBgTaskAndGenMapRosterParity();
   await testHttpActivityEndpoint();
   console.log(JSON.stringify({ ok: true, suite: 'live-activity' }));
 }
@@ -3104,6 +3105,148 @@ function testCancelSoftWaitAndLargeWindowPct() {
     try { fs.rmSync(ctx.base, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 }); } catch { /* ignore */ }
   }
   console.log('user_cancelled soft state & 1M window pct level: ok');
+}
+
+function testLongRunningToolBgTaskAndGenMapRosterParity() {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'cb-live-longrun-'));
+  const dbPath = path.join(base, 'aionui-backend.db');
+  const brainRoot = path.join(base, 'brain');
+  fs.mkdirSync(brainRoot, { recursive: true });
+  try {
+    const now = Date.now();
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversations (id TEXT PRIMARY KEY, name TEXT, type TEXT, status TEXT, extra TEXT, updated_at INTEGER);
+      CREATE TABLE acp_session (conversation_id TEXT PRIMARY KEY, agent_id TEXT, session_id TEXT, session_status TEXT, session_config TEXT);
+      CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT, msg_id TEXT, type TEXT, position TEXT, hidden INTEGER DEFAULT 0, content TEXT, created_at INTEGER);
+      CREATE TABLE teams (id TEXT PRIMARY KEY, name TEXT, workspace TEXT, agents TEXT, updated_at INTEGER);
+    `);
+    const insConv = db.prepare('INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?)');
+    const insAcp = db.prepare('INSERT INTO acp_session VALUES (?, ?, ?, ?, ?)');
+    const insTeam = db.prepare('INSERT INTO teams VALUES (?, ?, ?, ?, ?)');
+    const insMsg = db.prepare('INSERT INTO messages (id, conversation_id, msg_id, type, position, hidden, content, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)');
+
+    // 1. Long running run_command at 3 min (> old 120s cap)
+    insConv.run('lr-lead', 'VPS Claude', 'acp', 'finished', JSON.stringify({ backend: 'custom', teamId: 't-lr1' }), now - 200000);
+    insConv.run('lr-mate', 'Antigravity', 'antigravity', 'finished', JSON.stringify({ backend: 'antigravity', teamId: 't-lr1' }), now - 180000);
+    insAcp.run('lr-mate', 'a9', 'sid-lr1', 'idle', '{}');
+    insTeam.run('t-lr1', '长命令团队', base, JSON.stringify([
+      { slot_id: 's-lr-l', conversation_id: 'lr-lead', name: 'VPS Claude', role: 'lead', backend: 'custom' },
+      { slot_id: 's-lr-m', conversation_id: 'lr-mate', name: 'Antigravity', role: 'teammate', backend: 'antigravity' },
+    ]), now - 180000);
+    insMsg.run('lr-lm1', 'lr-lead', 'lr-lm1', 'text', 'left', JSON.stringify({ content: '已派单开录，等待回执。' }), now - 200000);
+    insMsg.run('lr-mu1', 'lr-mate', 'lr-mu1', 'text', 'right', JSON.stringify({ content: '开始录制' }), now - 190000);
+    insMsg.run('lr-mt1', 'lr-mate', 'lr-mt1', 'tool_call', 'left', JSON.stringify({
+      call_id: 'lr-c1', name: 'run_command', status: 'running', args: { CommandLine: 'python run_rec_r_fullrun.py' },
+    }), now - 180000);
+
+    // 2. Backgrounded shell task running in transcript at 6 min (> old 5 min cap)
+    const sidBg = 'sid-lr-bg';
+    const bgLogDir = path.join(brainRoot, sidBg, '.system_generated', 'logs');
+    fs.mkdirSync(bgLogDir, { recursive: true });
+    fs.writeFileSync(path.join(bgLogDir, 'transcript.jsonl'), `${[
+      JSON.stringify({ step_index: 1, type: 'USER_INPUT', created_at: new Date(now - 370000).toISOString(), content: '执行长录制' }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', created_at: new Date(now - 360000).toISOString(), content: `Tool is running as a background task with task id: ${sidBg}/task-6080\nTask Description: Run final R-segment recording` }),
+    ].join('\n')}\n`, 'utf8');
+    insConv.run('bg-lead', 'VPS Claude', 'acp', 'finished', JSON.stringify({ backend: 'custom', teamId: 't-lr2' }), now - 400000);
+    insConv.run('bg-mate', 'Antigravity', 'antigravity', 'finished', JSON.stringify({ backend: 'antigravity', teamId: 't-lr2' }), now - 360000);
+    insAcp.run('bg-mate', 'a9', sidBg, 'idle', '{}');
+    insTeam.run('t-lr2', '后台录制团队', base, JSON.stringify([
+      { slot_id: 's-bg-l', conversation_id: 'bg-lead', name: 'VPS Claude', role: 'lead', backend: 'custom' },
+      { slot_id: 's-bg-m', conversation_id: 'bg-mate', name: 'Antigravity', role: 'teammate', backend: 'antigravity' },
+    ]), now - 360000);
+    insMsg.run('bg-lm1', 'bg-lead', 'bg-lm1', 'text', 'left', JSON.stringify({ content: '等待回执。' }), now - 400000);
+    insMsg.run('bg-mu1', 'bg-mate', 'bg-mu1', 'text', 'right', JSON.stringify({ content: '执行长录制' }), now - 370000);
+    insMsg.run('bg-mt1', 'bg-mate', 'bg-mt1', 'tool_call', 'left', JSON.stringify({
+      call_id: 'bg-c1', name: 'run_command', status: 'completed',
+      args: { CommandLine: 'python run_rec_r_fullrun.py' },
+      output: `Tool is running as a background task with task id: ${sidBg}/task-6080`,
+    }), now - 360000);
+
+    // 3. generatingIds elevates non-self teammate, while later left_text blocks stale genMap
+    insConv.run('gm-lead', 'VPS Claude', 'acp', 'finished', JSON.stringify({ backend: 'custom', teamId: 't-lr3' }), now - 60000);
+    insConv.run('gm-mate1', 'MateActive', 'antigravity', 'finished', JSON.stringify({ backend: 'antigravity', teamId: 't-lr3' }), now - 60000);
+    insConv.run('gm-mate2', 'MateReplied', 'antigravity', 'finished', JSON.stringify({ backend: 'antigravity', teamId: 't-lr3' }), now - 5000);
+    insTeam.run('t-lr3', 'GenLog团队', base, JSON.stringify([
+      { slot_id: 's-gm-l', conversation_id: 'gm-lead', name: 'VPS Claude', role: 'lead', backend: 'custom' },
+      { slot_id: 's-gm-m1', conversation_id: 'gm-mate1', name: 'MateActive', role: 'teammate', backend: 'antigravity' },
+      { slot_id: 's-gm-m2', conversation_id: 'gm-mate2', name: 'MateReplied', role: 'teammate', backend: 'antigravity' },
+    ]), now - 5000);
+    insMsg.run('gm-lm1', 'gm-lead', 'gm-lm1', 'text', 'left', JSON.stringify({ content: '已派单' }), now - 60000);
+    insMsg.run('gm-m1t', 'gm-mate1', 'gm-m1t', 'text', 'left', JSON.stringify({ content: '上轮完成' }), now - 60000);
+    insMsg.run('gm-m2t', 'gm-mate2', 'gm-m2t', 'text', 'left', JSON.stringify({ content: '新回复已结束' }), now - 5000);
+    db.close();
+
+    const snap1 = liveReader.readConversationLiveActivity({
+      teamId: 't-lr1', conversationId: 'lr-lead', uiBusy: false,
+      aionUiDbPath: dbPath, antigravityBrainRoot: brainRoot, now, skipTeamRolesConfig: true,
+    });
+    const lrLead = snap1.teamRoster.find((r) => r.conversationId === 'lr-lead');
+    const lrMate = snap1.teamRoster.find((r) => r.conversationId === 'lr-mate');
+    assert.equal(lrMate.state, 'working', '3-min running run_command must stay working in teamRoster');
+    assert.equal(lrLead.state, 'waiting', 'lead must stay waiting while teammate runs 3-min command');
+    const sb1 = liveReader.readAllTeamsSidebarStatuses({ dbPath, now, skipTeamRolesConfig: true });
+    assert.equal(sb1.teams['t-lr1'].memberStates['s-lr-m'], 'working', '3-min running run_command must stay working in sidebar');
+    assert.equal(sb1.teams['t-lr1'].state, 'working');
+
+    const snap2Lead = liveReader.readConversationLiveActivity({
+      teamId: 't-lr2', conversationId: 'bg-lead', uiBusy: false,
+      aionUiDbPath: dbPath, antigravityBrainRoot: brainRoot, now, skipTeamRolesConfig: true,
+    });
+    const bgMate = snap2Lead.teamRoster.find((r) => r.conversationId === 'bg-mate');
+    assert.equal(bgMate.state, 'working', '6-min running transcript shell bgTask must stay working in teamRoster');
+    const snap2Self = liveReader.readConversationLiveActivity({
+      teamId: 't-lr2', conversationId: 'bg-mate', uiBusy: null,
+      aionUiDbPath: dbPath, antigravityBrainRoot: brainRoot, now, skipTeamRolesConfig: true,
+    });
+    const bgWorker = (snap2Self.workers || []).find((w) => w.id === `${sidBg}/task-6080`);
+    assert.ok(bgWorker && bgWorker.status === 'running', '6-min running shell bgTask must remain running in self view');
+
+    const genMap = new Map([
+      ['gm-mate1', now - 20000],
+      ['gm-mate2', now - 20000],
+    ]);
+    const snap3 = liveReader.readConversationLiveActivity({
+      teamId: 't-lr3', conversationId: 'gm-lead', uiBusy: false,
+      aionUiDbPath: dbPath, antigravityBrainRoot: brainRoot, now, skipTeamRolesConfig: true,
+      generatingIds: genMap,
+    });
+    const gm1 = snap3.teamRoster.find((r) => r.conversationId === 'gm-mate1');
+    const gm2 = snap3.teamRoster.find((r) => r.conversationId === 'gm-mate2');
+    assert.equal(gm1.state, 'working', 'genMap must elevate non-self teammate without newer reply to working');
+    assert.equal(gm2.state, 'done', 'later left_text reply must block stale genMap entry');
+
+    // 4. Failed Compact conversation + tips error 5s ago must NOT stay running=true / phaseLabel='处理中'
+    const db4 = new DatabaseSync(dbPath);
+    db4.prepare('INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?)').run(
+      'err-cmp-lead', 'VPS Claude', 'acp', 'finished',
+      JSON.stringify({ backend: 'custom', teamId: 't-lr4' }), now - 5000,
+    );
+    db4.prepare('INSERT INTO teams VALUES (?, ?, ?, ?, ?)').run(
+      't-lr4', '压缩报错团队', base,
+      JSON.stringify([{ slot_id: 's-ec-l', conversation_id: 'err-cmp-lead', name: 'VPS Claude', role: 'lead', backend: 'custom' }]),
+      now - 5000,
+    );
+    const insM4 = db4.prepare('INSERT INTO messages (id, conversation_id, msg_id, type, position, hidden, content, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)');
+    insM4.run('ec-u1', 'err-cmp-lead', 'ec-u1', 'text', 'right', JSON.stringify({ content: '/compact 保留摘要' }), now - 9000);
+    insM4.run('ec-t1', 'err-cmp-lead', 'ec-t1', 'acp_tool_call', 'left', JSON.stringify({
+      update: { tool_call_id: 'tc-ec', title: 'Compact conversation', status: 'failed', raw_output: { error: "You've hit your 5-hour limit" } },
+    }), now - 7000);
+    insM4.run('ec-e1', 'err-cmp-lead', 'ec-e1', 'tips', 'left', JSON.stringify({
+      type: 'error', content: 'The upstream Agent failed while handling the request', error: { code: 'UNKNOWN_UPSTREAM_ERROR', message: 'The upstream Agent failed while handling the request' },
+    }), now - 5000);
+    db4.close();
+
+    const snap4 = liveReader.readConversationLiveActivity({
+      teamId: 't-lr4', conversationId: 'err-cmp-lead', uiBusy: null,
+      aionUiDbPath: dbPath, antigravityBrainRoot: brainRoot, now, skipTeamRolesConfig: true,
+    });
+    assert.equal(snap4.running, false, 'failed compact + tips error must not stay running=true');
+    assert.equal(snap4.phase, 'error', 'failed compact + tips error must report phase=error');
+  } finally {
+    try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 }); } catch { /* ignore */ }
+  }
+  console.log('long-running tool, bgTask & genMap roster parity: ok');
 }
 
 main().catch((err) => {

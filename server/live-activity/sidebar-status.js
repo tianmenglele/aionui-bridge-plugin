@@ -276,15 +276,18 @@ function readAllTeamsSidebarStatuses(opts = {}) {
               ? (mc && mc.status)
               : (mc && mc.update && mc.update.status);
             const normSt = normalizeActionStatus(rawSt);
+            const toolLabel = String((mc && (mc.title || mc.name || (mc.update && mc.update.title))) || '');
             if (!settled && !latestToolAt && mAt > 0) {
               latestToolAt = mAt;
               latestToolStatus = normSt;
-              const toolLabel = String((mc && (mc.title || mc.name || (mc.update && mc.update.title))) || '');
               if (normSt === 'completed' && /compact[\s_-]+conversation/i.test(toolLabel)) {
                 latestToolIsCompletedCompact = true;
               }
             }
-            if (!settled && mAt > 0 && (now - mAt) <= 120000 && normSt === 'running') {
+            const isLongTool = mr.type === 'acp_tool_call'
+              || /run_command|local_job|bash|shell|exec|workflow|subagent|invoke_subagent|run_workflow/i.test(toolLabel);
+            const maxRunMs = isLongTool ? 600000 : 120000;
+            if (!settled && mAt > 0 && (now - mAt) <= maxRunMs && normSt === 'running') {
               hasActiveTool = true;
             }
             if (normSt === 'completed' && mAt > lastOkAt) {

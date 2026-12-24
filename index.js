@@ -184,7 +184,7 @@ function createPlugin(initialHostCtx = {}) {
           ? true
           : ((uiBusyRaw === '0' || uiBusyRaw === 'false') ? false : null);
         applyCors();
-        sendJson(res, 200, getLiveActivityReader().readConversationLiveActivity({ teamId, conversationId, uiBusy }));
+        sendJson(res, 200, getLiveActivityReader().readConversationLiveActivity({ teamId, conversationId, uiBusy, useGeneratingLog: true }));
         return true;
       }
       if (req.method === 'GET' && subPath === '/events') {

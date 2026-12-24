@@ -858,6 +858,13 @@ function readTeamRosterStatuses(db, teamId, selfCid, selfInfo, opts = {}) {
   }
 
   const now = Number(opts.now || Date.now());
+  let genIds = null;
+  let genMap = null;
+  if (opts.generatingIds instanceof Map) genMap = opts.generatingIds;
+  else if (opts.generatingIds instanceof Set) genIds = opts.generatingIds;
+  else if (opts.useGeneratingLog === true || (!opts.aionUiDbPath && !opts.dbPath && opts.useGeneratingLog !== false)) {
+    try { genMap = require('./aionui-generating-log').readGeneratingConversationMap(now); } catch { genMap = null; }
+  }
   const disabledMap = loadDisabledMemberMap(opts);
   const disabledSet = disabledMap.get(String(teamId)) || null;
   const convStmt = db.prepare('SELECT id, name, type, status, extra, updated_at FROM conversations WHERE id = ?');
@@ -931,6 +938,7 @@ function readTeamRosterStatuses(db, teamId, selfCid, selfInfo, opts = {}) {
     let sawNonCompactTriggerBeforeLeftText = false;
     let latestLeftErrorText = '';
     let latestLeftErrorKind = '';
+    let lastErrAt = 0;
     let latestLeftToolSummary = '';
     let latestStartedAt = 0;
     let activeSubagentCount = 0;
@@ -953,6 +961,7 @@ function readTeamRosterStatuses(db, teamId, selfCid, selfInfo, opts = {}) {
             latestLeftErrorText = errTxt;
             latestLeftErrorKind = errKind;
           }
+          if (!lastErrAt && mAt > 0) lastErrAt = mAt;
         }
       } else if (mr.type === 'tool_call' || mr.type === 'acp_tool_call') {
         hasAnyLeftWork = true;
@@ -960,6 +969,7 @@ function readTeamRosterStatuses(db, teamId, selfCid, selfInfo, opts = {}) {
         let rawStatus = '';
         let summaryStr = '';
         let isSubOrWf = false;
+        let isLongTool = false;
         if (mr.type === 'tool_call' && mc && typeof mc === 'object') {
           rawStatus = mc.status;
           const tArgs = stripJsonStringTwice(mc.args || mc.input);
@@ -974,6 +984,8 @@ function readTeamRosterStatuses(db, teamId, selfCid, selfInfo, opts = {}) {
           const s = summarizeToolAction(mc.name, tArgs, mc.status, mc.output, null);
           summaryStr = compactText(`${s.verb}${s.summary ? `：${s.summary}` : ''}`, 48);
           isSubOrWf = s.verb === '派子代理' || s.verb === '跑工作流' || s.verb === '派蜂巢';
+          isLongTool = ['跑命令', '后台执行', '派子代理', '跑工作流', '派蜂巢'].includes(s.verb)
+            || /run_command|local_job|bash|shell|exec|workflow|subagent/i.test(lowToolName);
         } else if (mr.type === 'acp_tool_call' && mc && mc.update && typeof mc.update === 'object') {
           const upd = mc.update;
           rawStatus = upd.status;
@@ -995,6 +1007,7 @@ function readTeamRosterStatuses(db, teamId, selfCid, selfInfo, opts = {}) {
           );
           summaryStr = compactText(`${s.verb}${s.summary ? `：${s.summary}` : ''}`, 48);
           isSubOrWf = s.verb === '派子代理' || s.verb === '跑工作流' || s.verb === '派蜂巢';
+          isLongTool = true;
         }
         if (!latestLeftToolSummary && summaryStr) latestLeftToolSummary = summaryStr;
         const alreadySettled = latestEffectiveKind === 'left_text' || latestEffectiveKind === 'left_error';
@@ -1012,7 +1025,8 @@ function readTeamRosterStatuses(db, teamId, selfCid, selfInfo, opts = {}) {
             latestToolIsCompletedCompact = true;
           }
         }
-        if (!alreadySettled && actSt === 'running' && mAt > 0 && (now - mAt) <= 120000) {
+        const activeToolMaxAgeMs = (isSubOrWf || isLongTool) ? 600000 : 120000;
+        if (!alreadySettled && actSt === 'running' && mAt > 0 && (now - mAt) <= activeToolMaxAgeMs) {
           hasActiveTool = true;
           if (!activeToolDetail && summaryStr) activeToolDetail = summaryStr;
           if (!latestStartedAt) latestStartedAt = mAt;
@@ -1061,12 +1075,35 @@ function readTeamRosterStatuses(db, teamId, selfCid, selfInfo, opts = {}) {
       && latestToolAt > 0
       && (now - latestToolAt) <= 45000,
     );
-    const isRunning = isRunningStatus(convStLow) || isRunningStatus(acpStLow) || hasActiveTool || hasRecentMidTurnTool;
-    if (isRunning) hasOtherActiveMember = true;
+    let hasGenRunning = false;
+    if (conversationId) {
+      if (genIds && genIds.has(conversationId)) {
+        hasGenRunning = true;
+      } else if (genMap && genMap.has(conversationId)) {
+        const genAt = Number(genMap.get(conversationId) || 0);
+        if (genAt > 0) {
+          const isSoftMateErr = latestLeftErrorKind === 'interrupted_wait' || latestLeftErrorKind === 'user_cancelled';
+          const errBlocksGen = ((latestEffectiveKind === 'left_error' && !isSoftMateErr) || isErrorStatus(convStLow) || isErrorStatus(acpStLow)) && (
+            lastErrAt >= genAt
+            || ((isErrorStatus(convStLow) || isErrorStatus(acpStLow)) && !isRunningStatus(convStLow) && !isRunningStatus(acpStLow))
+          );
+          const replyBlocksGen = !isRunningStatus(convStLow)
+            && !isRunningStatus(acpStLow)
+            && latestEffectiveKind === 'left_text'
+            && latestLeftTextAt > genAt + 1000
+            && (now - genAt) > 12000;
+          if (!errBlocksGen && !replyBlocksGen) {
+            hasGenRunning = true;
+          }
+        }
+      }
+    }
+    const baseRunning = isRunningStatus(convStLow) || isRunningStatus(acpStLow) || hasActiveTool || hasRecentMidTurnTool || hasGenRunning;
 
     let teammateTr = null;
     const trSid = String((acpRow && acpRow.session_id) || '').trim();
-    if (isAgy && trSid && (isRunning || (latestMsgAt > 0 && (now - latestMsgAt) <= 300000))) {
+    const trWindowMs = latestEffectiveKind === 'left_tool' ? 900000 : 300000;
+    if (isAgy && trSid && (baseRunning || (latestMsgAt > 0 && (now - latestMsgAt) <= trWindowMs))) {
       teammateTr = readAntigravityTranscriptTail(trSid, opts);
       if (teammateTr && teammateTr.filePath) {
         watchedTranscripts.push({
@@ -1076,6 +1113,32 @@ function readTeamRosterStatuses(db, teamId, selfCid, selfInfo, opts = {}) {
         });
       }
     }
+
+    let hasActiveBgTask = false;
+    if (teammateTr && Array.isArray(teammateTr.bgTasks) && teammateTr.bgTasks.length && latestEffectiveKind !== 'left_error') {
+      for (const bt of teammateTr.bgTasks) {
+        if (!bt || bt.status !== 'running') continue;
+        const btAt = Number(bt.updatedAt || bt.startedAt || 0);
+        if (latestLeftTextAt > 0 && btAt > 0 && latestLeftTextAt > btAt + 1000) continue;
+        if (bt.subType === 'timer') {
+          const timerMaxMs = (Number(bt.timerSec || 60) * 1000) + 20000;
+          if (btAt > 0 && (now - btAt) > timerMaxMs) continue;
+        } else if (btAt <= 0 || (now - btAt) > 900000) {
+          continue;
+        }
+        hasActiveBgTask = true;
+        hasActiveTool = true;
+        if (!activeToolDetail) {
+          const btLabel = String(bt.task || bt.role || '后台任务').trim();
+          activeToolDetail = compactText(`后台执行：${btLabel}`, 48);
+        }
+        if (!latestStartedAt && btAt > 0) latestStartedAt = btAt;
+        break;
+      }
+    }
+
+    const isRunning = baseRunning || hasActiveBgTask;
+    if (isRunning) hasOtherActiveMember = true;
 
     if (teammateTr && teammateTr.latestSteps && Array.isArray(teammateTr.latestSteps.steps) && teammateTr.latestSteps.steps.length && Number(teammateTr.latestSteps.at || 0) >= mateStepsAt) {
       mateSteps = teammateTr.latestSteps.steps;
@@ -1854,6 +1917,10 @@ function readConversationLiveActivity({ conversationId = '', teamId = '', uiBusy
         const timerExceeded = latestObservedAt > 0 && wStart > 0 && (latestObservedAt - wStart) > ((Number(w.timerSec || 60) * 1000) + 20000);
         return !timerExceeded;
       }
+      if (w.kind === 'background' && w.subType === 'shell') {
+        const wAt = Number(w.updatedAt || w.startedAt || 0);
+        return wAt > 0 && (now - wAt) <= 900000 && !(lastAssistantTextAt > wAt + 1000);
+      }
       if (w.isLocalJob) {
         const wAt = Number(w.updatedAt || w.startedAt || 0);
         return wAt > 0 && (now - wAt) <= 300000;
@@ -1938,7 +2005,7 @@ function readConversationLiveActivity({ conversationId = '', teamId = '', uiBusy
         const wAt = Number(w.updatedAt || w.startedAt || 0);
         const textRepliedAfterBg = lastAssistantTextAt > 0 && lastAssistantTextAt > (Number(w.startedAt || w.updatedAt || 0) + 1000) && (!w.isLocalJob || lastToolAt <= lastAssistantTextAt);
         const crashedThenReplied = lastTipsErrorAt > 0 && wAt > 0 && wAt <= lastTipsErrorAt && lastAssistantTextAt > lastTipsErrorAt;
-        const staleOrphan = (now - latestObservedAt) > 90000 && wAt > 0 && (now - wAt) > 300000;
+        const staleOrphan = (now - latestObservedAt) > 90000 && wAt > 0 && (now - wAt) > 900000;
         if (textRepliedAfterBg || crashedThenReplied || staleOrphan) {
           return {
             ...w,
@@ -2100,7 +2167,8 @@ function readConversationLiveActivity({ conversationId = '', teamId = '', uiBusy
     );
     const hasCurrentInProgressStep = !state.stepsFromPrevTurn && state.steps.some((s) => s.status === 'in_progress');
     const lastEventAt = Math.max(Number(conv.updated_at || 0), (transcriptData && transcriptData.latestAt) || 0, lastToolAt);
-    const recentTurnActivity = !turnSoftCancelled && !turnSoftInterrupted && (now - lastEventAt) < 90000
+    const latestActAborted = Boolean(latestAct && (latestAct.status === 'error' || latestAct.status === 'cancelled'));
+    const recentTurnActivity = !turnSoftCancelled && !turnSoftInterrupted && !latestTipsError && !convOrAcpErr && !latestActAborted && (now - lastEventAt) < 90000
       && (hasCurrentInProgressStep || inPlanMode || (!isCompletedCompactTurn && lastToolAt > 0 && lastToolAt >= lastAssistantTextAt));
     let running;
     if (uiBusyVal === true) {

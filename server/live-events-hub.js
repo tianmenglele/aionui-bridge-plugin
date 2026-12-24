@@ -58,7 +58,7 @@ function writeSseEvent(res, eventName, dataObj) {
 function createLiveEventsHub(opts = {}) {
   const readActivity = typeof opts.readActivity === 'function'
     ? opts.readActivity
-    : (args) => require('./live-activity-reader').readConversationLiveActivity(args);
+    : (args) => require('./live-activity-reader').readConversationLiveActivity({ useGeneratingLog: true, ...args });
   const readSidebarStatuses = typeof opts.readSidebarStatuses === 'function'
     ? opts.readSidebarStatuses
     : () => require('./live-activity-reader').readAllTeamsSidebarStatuses({ dbPath: getDbPath(), useGeneratingLog: true });

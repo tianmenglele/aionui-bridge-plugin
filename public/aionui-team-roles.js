@@ -15791,6 +15791,7 @@
       return fetchCompactHandoff(cid, opts.tid, opts.slotId, 1500).then(function (handoff) {
         var hint = handoff && handoff.retentionHint ? String(handoff.retentionHint).trim() : '';
         var baseKeep = hint || '当前核心目标、真实已改文件精确相对路径（对照 git status --short 与 git diff --stat）、实测结论、已知雷区与下一步写边界';
+        baseKeep = baseKeep.replace(/^保留[：:]\s*/, '');
         var compactPrompt = '/compact 保留：' + baseKeep + '。本轮仅生成精简交接摘要，严禁调用任何工具。';
         return aionCoreFetch(sendUrl, {
           method: 'POST',
@@ -15986,7 +15987,8 @@
         var busyNow = Boolean((curTgt.panel && (isSendBoxBusy(curTgt.panel) || isSendBoxInputDraftActive(curTgt.panel)))
           || (liveActState.data && liveActState.data.running)
           || (isTeamLeaderSession(latestData, tgt.tid, '') && hasRunningTeammateInRoster(latestData)));
-        if (busyNow || curTgt.key !== tgt.key) {
+        var errNow = Boolean(latestData && (latestData.phase === 'error' || latestData.lastError || /限流|异常/.test(String(latestData.phaseLabel || ''))));
+        if (busyNow || errNow || curTgt.key !== tgt.key) {
           cancelAutoCompactBanner();
           return;
         }
@@ -16058,7 +16060,16 @@
     var cfg = getAutoCompactCfg();
     var teamMateBusy = Boolean(d && d.conversationId && isTeamLeaderSession(d, tgt && tgt.tid, '') && hasRunningTeammateInRoster(d));
     var busy = Boolean(!d || !d.conversationId || d.running || teamMateBusy || (nativeRun && nativeRun.busy) || (tgt && tgt.panel && isSendBoxBusy(tgt.panel)));
-    if (!cfg.enabled || busy || !tgt || !tgt.key || isSendBoxInputDraftActive(tgt.panel)) {
+    var sessionErrNow = Boolean(d && (d.phase === 'error' || d.lastError || /限流|异常/.test(String(d.phaseLabel || ''))));
+    var dActs = (d && Array.isArray(d.actions)) ? d.actions : [];
+    var firstAct = dActs.length ? dActs[0] : null;
+    if (d && d.conversationId && firstAct && firstAct.status === 'error'
+      && /compact/i.test(String((firstAct.summary || '') + ' ' + (firstAct.tool || '') + ' ' + (firstAct.verb || '')))) {
+      markCompactFailureCooldown(d.conversationId, 600000);
+      if (liveActState.acCountdownKey) cancelAutoCompactBanner();
+      return;
+    }
+    if (!cfg.enabled || busy || sessionErrNow || !tgt || !tgt.key || isSendBoxInputDraftActive(tgt.panel)) {
       if (tgt && tgt.key) delete liveActState.acIdleSinceByKey[tgt.key];
       if (liveActState.acCountdownKey) cancelAutoCompactBanner();
       return;
@@ -16653,6 +16664,9 @@
     var rState = (rItem && rItem.state) ? normalizeMemberLiveState(rItem.state) : '';
     var sbState = sbMState ? normalizeMemberLiveState(sbMState) : '';
     var state = rState || sbState || nativeTabState || 'idle';
+    if ((state === 'done' || state === 'idle') && sbState === 'working') {
+      state = 'working';
+    }
     var liveSource = (rState || sbState || nativeTabState !== 'idle' || warmupFailed) ? 'roster' : 'fallback';
     if (nativeTabState === 'working' || (isActSlot && activePanelBusyNow && !(rState === 'waiting' && nativeTabState !== 'working'))) {
       state = (rState === 'thinking') ? 'thinking' : 'working';
@@ -16663,8 +16677,7 @@
     } else if (nativeTabState === 'waiting' && (state === 'idle' || state === 'done')) {
       state = 'waiting';
     } else if ((state === 'working' || state === 'thinking')
-      && ((isActSlot && !activePanelBusyNow && (nativeTabState === 'idle' || nativeTabState === 'done'))
-        || (!isActSlot && nativeTabState === 'done'))) {
+      && (isActSlot && !activePanelBusyNow && (nativeTabState === 'idle' || nativeTabState === 'done'))) {
       state = 'done';
     }
     var stateOverridden = Boolean(rState && state !== rState);
@@ -16844,7 +16857,7 @@
       var nativeTabState = readTabNativeStatusFallback(tabEl);
       var warmupFailed = hasTabWarmupFailed(tabEl);
       var rState = (rItem && rItem.state) ? normalizeMemberLiveState(rItem.state) : '';
-      var sbMState = (!rState && sbMemberStates && slotId && sbMemberStates[slotId])
+      var sbMState = (sbMemberStates && slotId && sbMemberStates[slotId])
         ? normalizeMemberLiveState(sbMemberStates[slotId])
         : '';
       var isActSlot = Boolean(slotId && activeSlotIdNow && slotId === activeSlotIdNow);
@@ -17074,7 +17087,6 @@
             }
             if (hasRealTabState) {
               usedCurRoster = true;
-              if (hasSpinner && tabAct === 0) tabAct = 1;
               if (tabAct > 0) {
                 state = 'working';
                 tip = '当前团队有 ' + tabAct + ' 名成员工作中';
@@ -17112,7 +17124,7 @@
                 else if (mst === 'done') doneCnt += 1;
               }
             }
-            if (hasSpinner && actCnt === 0) actCnt = 1;
+            if (hasSpinner && actCnt === 0 && waitCnt === 0 && errCnt === 0) actCnt = 1;
             if (actCnt > 0) {
               state = 'working';
               tip = '当前团队有 ' + actCnt + ' 名成员工作中';
@@ -17129,7 +17141,7 @@
           }
         }
         if (!usedCurRoster) {
-          if (hasSpinner) {
+          if (hasSpinner && !(sbTeam && Number(sbTeam.working || 0) === 0 && (sbTeam.state === 'error' || sbTeam.leadState === 'error'))) {
             state = 'working';
             tip = '团队运行中';
           } else if (sbTeam && sbTeam.state) {
@@ -20544,6 +20556,18 @@
       '.cb-err-rec-btn.is-pri { border-color:rgba(127,200,160,0.45); background:rgba(127,200,160,0.18); color:#d8f5e5; }',
       '.cb-err-rec-btn.is-pri:hover { background:rgba(127,200,160,0.28); }',
       '.cb-err-rec-status { font-size:11px; color:#94a3b8; }',
+      '[data-cb-err-info-folded="1"] { padding:0 !important; background:transparent !important; border-color:transparent !important; box-shadow:none !important; }',
+      '[data-cb-err-info-folded="1"] > :not([data-cb-err-recovery="1"]) { display:none !important; }',
+      '[data-cb-err-info-folded="1"] > [data-cb-err-recovery="1"].cb-err-rec-bar.is-folded { margin-top:0 !important; padding:5px 10px !important; border-radius:7px !important; background:rgba(148,163,184,0.08) !important; border:1px solid rgba(148,163,184,0.2) !important; flex-direction:row !important; align-items:center !important; justify-content:space-between !important; gap:8px !important; color:#94a3b8 !important; font-size:11.5px !important; }',
+      '[data-theme="light"] [data-cb-err-info-folded="1"] > [data-cb-err-recovery="1"].cb-err-rec-bar.is-folded, [data-cb-theme="light"] [data-cb-err-info-folded="1"] > [data-cb-err-recovery="1"].cb-err-rec-bar.is-folded { background:rgba(100,116,139,0.08) !important; border-color:rgba(100,116,139,0.22) !important; color:#475569 !important; }',
+      '.cb-err-rec-fold-main { display:flex; align-items:center; gap:7px; min-width:0; flex:1 1 auto; }',
+      '.cb-err-rec-fold-tag { padding:1px 6px; border-radius:4px; font-size:10.5px; font-weight:600; background:rgba(148,163,184,0.16); color:#cbd5e1; white-space:nowrap; flex-shrink:0; }',
+      '[data-theme="light"] .cb-err-rec-fold-tag, [data-cb-theme="light"] .cb-err-rec-fold-tag { background:rgba(100,116,139,0.14); color:#334155; }',
+      '.cb-err-rec-fold-txt { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }',
+      '.cb-err-rec-fold-btn { cursor:pointer; border:none; background:transparent; color:#94a3b8; font-size:11px; padding:1px 4px; border-radius:4px; white-space:nowrap; flex-shrink:0; }',
+      '.cb-err-rec-fold-btn:hover { background:rgba(148,163,184,0.16); color:#e2e8f0; }',
+      '[data-theme="light"] .cb-err-rec-fold-btn, [data-cb-theme="light"] .cb-err-rec-fold-btn { color:#64748b; }',
+      '[data-theme="light"] .cb-err-rec-fold-btn:hover, [data-cb-theme="light"] .cb-err-rec-fold-btn:hover { background:rgba(100,116,139,0.12); color:#1e293b; }',
     ].join('\n')));
     document.head.appendChild(st);
     errRecState.styleInjected = true;
@@ -21201,6 +21225,24 @@
     }
   }
 
+  function buildInfoFoldNotice(cls, isLatest, isBusyNow) {
+    var superseded = Boolean((isLatest && isBusyNow) || !isLatest);
+    if (cls && cls.kind === 'bg_wait_interrupted') {
+      return {
+        tag: '非故障提示',
+        text: superseded
+          ? '上一轮后台等待被打断，新指令已继续执行（可忽略）'
+          : '上一轮后台等待被打断（非上游故障，展开可点续跑）',
+      };
+    }
+    return {
+      tag: '已手动停止',
+      text: superseded
+        ? '上一轮已手动停止，后续对话正常进行'
+        : '本轮已手动停止（非上游故障，展开可从断点续跑）',
+    };
+  }
+
   function syncErrorCardsForPane(paneTgt, paneNativeRun, paneSlotId, barDom) {
     if (!paneTgt || !paneTgt.panel || (!paneTgt.cid && !paneTgt.tid)) return 0;
     var scroller = findScrollerForPanel(paneTgt.panel);
@@ -21284,9 +21326,18 @@
         continue;
       }
 
+      var isInfoFoldable = Boolean(cls && cls.isInfo);
+      var isUserExpanded = Boolean(isInfoFoldable && card.getAttribute && card.getAttribute('data-cb-err-info-expanded') === '1');
+      var isFolded = Boolean(isInfoFoldable && !isUserExpanded);
+      if (isFolded) {
+        if (card.getAttribute('data-cb-err-info-folded') !== '1') card.setAttribute('data-cb-err-info-folded', '1');
+      } else if (card.hasAttribute && card.hasAttribute('data-cb-err-info-folded')) {
+        card.removeAttribute('data-cb-err-info-folded');
+      }
+
       var isCountingThis = (errRecState.countdownFp === fp && errRecState.countdownConv === convKey && errRecState.countdownRemain > 0);
       var box = card.querySelector('[data-cb-err-recovery="1"]');
-      var sig = [fp, cls.kind, isLatest ? '1' : '0', autoOn ? '1' : '0', dec.reason, isBusyNow ? '1' : '0', isCountingThis ? errRecState.countdownRemain : 0, alreadyHandled ? '1' : '0', cls.resumeAfterTs ? Math.floor(Date.now() / 60000) : 0].join('|');
+      var sig = [fp, cls.kind, isLatest ? '1' : '0', autoOn ? '1' : '0', dec.reason, isBusyNow ? '1' : '0', isCountingThis ? errRecState.countdownRemain : 0, alreadyHandled ? '1' : '0', cls.resumeAfterTs ? Math.floor(Date.now() / 60000) : 0, isFolded ? '1' : '0'].join('|');
       if (box && box.getAttribute('data-cb-err-sig') === sig) continue;
       if (!box) {
         box = document.createElement('div');
@@ -21295,6 +21346,38 @@
         card.appendChild(box);
       }
       box.setAttribute('data-cb-err-sig', sig);
+      if (isFolded) {
+        var foldNotice = buildInfoFoldNotice(cls, isLatest, isBusyNow);
+        box.className = 'cb-err-rec-bar is-info is-folded';
+        box.innerHTML = '';
+        var foldMain = document.createElement('div');
+        foldMain.className = 'cb-err-rec-fold-main';
+        var foldTag = document.createElement('span');
+        foldTag.className = 'cb-err-rec-fold-tag';
+        foldTag.textContent = foldNotice.tag;
+        var foldTxt = document.createElement('span');
+        foldTxt.className = 'cb-err-rec-fold-txt';
+        foldTxt.textContent = foldNotice.text;
+        foldTxt.title = foldNotice.text;
+        foldMain.appendChild(foldTag);
+        foldMain.appendChild(foldTxt);
+        var expandBtn = document.createElement('button');
+        expandBtn.type = 'button';
+        expandBtn.className = 'cb-err-rec-fold-btn';
+        expandBtn.setAttribute('data-cb-err-fold-toggle', 'expand');
+        expandBtn.textContent = '展开详情';
+        (function (cCard, cTgt, cRun, cSlot) {
+          expandBtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            if (cCard.setAttribute) cCard.setAttribute('data-cb-err-info-expanded', '1');
+            if (cCard.removeAttribute) cCard.removeAttribute('data-cb-err-info-folded');
+            syncErrorCardsForPane(cTgt, cRun, cSlot, barDom);
+          });
+        })(card, paneTgt, paneNativeRun, slotId);
+        box.appendChild(foldMain);
+        box.appendChild(expandBtn);
+        continue;
+      }
       box.className = 'cb-err-rec-bar' + (cls.isInfo ? ' is-info' : (cls.autoResume ? '' : ' is-warn'));
       box.innerHTML = '';
 
@@ -21395,6 +21478,21 @@
           syncErrorCardsForPane(cTgt, cRun, cSlot, barDom);
         });
         acts.appendChild(toggleBtn);
+        if (isInfoFoldable) {
+          var collapseBtn = document.createElement('button');
+          collapseBtn.type = 'button';
+          collapseBtn.className = 'cb-err-rec-btn';
+          collapseBtn.setAttribute('data-cb-err-fold-toggle', 'collapse');
+          collapseBtn.textContent = '收起提示';
+          (function (cCard) {
+            collapseBtn.addEventListener('click', function (ev) {
+              ev.stopPropagation();
+              if (cCard.removeAttribute) cCard.removeAttribute('data-cb-err-info-expanded');
+              syncErrorCardsForPane(cTgt, cRun, cSlot, barDom);
+            });
+          })(card);
+          acts.appendChild(collapseBtn);
+        }
       })(fp, cls, dec.switchModel, paneTgt.tid, slotId, paneTgt.cid, convKey, paneTgt, paneNativeRun);
 
       var stEl = document.createElement('span');
